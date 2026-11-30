@@ -138,7 +138,7 @@ final class CatchUpScheduler {
         return reference < slot
     }
 
-    private static func loadRepositories() -> [Repository] {
+    nonisolated static func loadRepositories() -> [Repository] {
         let support = FileManager.default
             .urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
         let url = support.appendingPathComponent("BorgMac/repositories.json")

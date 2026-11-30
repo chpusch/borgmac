@@ -41,6 +41,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         WiFiMonitor.shared.start()
         CatchUpScheduler.shared.start()
 
+        // Rewrite passphrases still stored with the old access list that
+        // only the build which wrote them can read silently. Done here, in
+        // the GUI, because a legacy item may need one confirmation in the
+        // system keychain dialog, which the launchd runner can't show.
+        // Off the main thread: that dialog blocks the calling thread.
+        let repoIds = CatchUpScheduler.loadRepositories().map(\.id)
+        DispatchQueue.global(qos: .utility).async {
+            Keychain.migrateLegacyItems(repoIds: repoIds)
+        }
+
         let nc = NotificationCenter.default
         nc.addObserver(
             self,

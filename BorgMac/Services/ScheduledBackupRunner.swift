@@ -167,11 +167,15 @@ enum ScheduledBackupRunner {
             return true
         }
 
-        guard let passphrase = Keychain.unattendedPassphrase(for: repoId) else {
+        let passphrase: String
+        switch Keychain.unattendedPassphraseResult(for: repoId) {
+        case .success(let value):
+            passphrase = value
+        case .failure(let error):
             finalizeFailure(
                 scheduleId: scheduleId, repoId: repoId, repoName: repo.name,
                 scheduleName: schedule.displayName,
-                error: "passphrase not available in the keychain"
+                error: error.message
             )
             return false
         }

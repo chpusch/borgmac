@@ -15,153 +15,104 @@ enum KeychainError: LocalizedError {
     }
 }
 
+/// Secrets in the user's login keychain: repository passphrases, BorgBase
+/// and BorgBox tokens.
+///
+/// ## Why the items carry an explicit access list
+///
+/// These items live in the file-based login keychain. There,
+/// `kSecAttrAccessible` has no effect: an item added without an explicit
+/// `SecAccess` is readable without a prompt only by the exact binary that
+/// created it, identified by its code signature. For an ad-hoc signed
+/// build that signature changes with every rebuild, and the headless
+/// `--run-backup` process started by launchd may be a different build
+/// than the GUI that last wrote the item. The GUI then gets the "BorgMac
+/// wants to use your confidential information" password dialog over and
+/// over, and the launchd runner, which can't show a dialog, simply fails
+/// with "passphrase not available in the keychain".
+///
+/// The old code made this worse by deleting and re-adding every item on
+/// every read, so the item's owner flipped to whichever build read it
+/// last.
+///
+/// Items are now written with an access list that lets BorgMac read them
+/// without a prompt from any build, as long as the login keychain is
+/// unlocked: the decrypt permission is not restricted to one binary.
+/// Existing items are rewritten once (tagged with `aclMarker`) the first
+/// time a read succeeds, and never again after that.
 enum Keychain {
     private static let service = "com.carlos.BorgMac"
 
+    /// Stored in `kSecAttrGeneric` on items written with the open access
+    /// list, so legacy items can be told apart and migrated exactly once.
+    private static let aclMarker = Data("borgmac-acl-v2".utf8)
+
+    // MARK: - Repository passphrases
+
     static func setPassphrase(_ passphrase: String, for repoId: UUID) throws {
-        let base: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: repoId.uuidString,
-        ]
-        SecItemDelete(base as CFDictionary)
-
-        guard let data = passphrase.data(using: .utf8) else {
-            throw KeychainError.encodingFailed
-        }
-
-        var attrs = base
-        attrs[kSecValueData as String] = data
-        // No trusted-apps ACL. Using `kSecAttrAccessible` means any process
-        // running as this user that queries the same service+account can
-        // read the item freely once the keychain is unlocked. This matches
-        // how most apps store secrets and — crucially — avoids the system
-        // keychain password dialog that pops up when the binary's code
-        // signature changes (every rebuild in ad-hoc signed dev builds,
-        // and every launchd-spawned `--run-backup` invocation).
-        attrs[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
-
-        let status = SecItemAdd(attrs as CFDictionary, nil)
-        guard status == errSecSuccess else {
-            throw KeychainError.unhandled(status)
-        }
+        try store(passphrase, service: service, account: repoId.uuidString,
+                  label: "BorgMac repository passphrase")
     }
 
-    /// Returns the stored passphrase without any biometric prompt.
-    /// The Keychain item itself is protected by the user's login
-    /// keychain (`kSecAttrAccessibleAfterFirstUnlock`), which is the
-    /// real security layer — the Touch ID gate we used to have on top
-    /// was pure UX theatre and was just nagging the user for every
-    /// read. Kept `async` for source compatibility with call sites
-    /// that awaited the old prompting variant.
-    ///
-    /// Also transparently migrates legacy items written with the old
-    /// trusted-apps ACL by rewriting them without it.
+    /// Returns the stored passphrase without any biometric prompt. Kept
+    /// `async` for source compatibility with call sites that awaited the
+    /// old prompting variant.
     static func passphrase(for repoId: UUID, reason: String) async -> String? {
-        guard let value = readPassphrase(for: repoId) else { return nil }
-        try? setPassphrase(value, for: repoId)
-        return value
+        read(service: service, account: repoId.uuidString,
+             label: "BorgMac repository passphrase").value
     }
 
-    /// Reads the passphrase without any biometric prompt. Used by scheduled
-    /// backups (launchd) where no user is at the keyboard. After a
-    /// successful read the item is transparently rewritten without the
-    /// legacy trusted-apps ACL, so future reads stop triggering the
-    /// "BorgMac wants to access your keychain" system dialog.
+    /// Reads the passphrase without any prompt of BorgMac's own. Used by
+    /// scheduled backups (launchd) where no user is at the keyboard.
     static func unattendedPassphrase(for repoId: UUID) -> String? {
-        guard let value = readPassphrase(for: repoId) else { return nil }
-        try? setPassphrase(value, for: repoId)
-        return value
+        read(service: service, account: repoId.uuidString,
+             label: "BorgMac repository passphrase").value
     }
 
-    /// Reads the passphrase without prompting. Used internally after successful auth.
-    private static func readPassphrase(for repoId: UUID) -> String? {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: repoId.uuidString,
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne,
-        ]
-        var item: CFTypeRef?
-        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
-              let data = item as? Data,
-              let str = String(data: data, encoding: .utf8) else {
-            return nil
+    /// Like `unattendedPassphrase(for:)`, but on failure explains why in
+    /// words the scheduled runner can put into the status file.
+    static func unattendedPassphraseResult(for repoId: UUID) -> Result<String, KeychainReadError> {
+        let (value, status) = read(service: service, account: repoId.uuidString,
+                                   label: "BorgMac repository passphrase")
+        if let value { return .success(value) }
+        return .failure(KeychainReadError(status: status))
+    }
+
+    /// Reads every repository passphrase once so that items still written
+    /// with the old, binary-bound access list are rewritten with the open
+    /// one. Call from the GUI: a legacy item may need the user to confirm
+    /// the system keychain dialog once, which the headless runner can't.
+    static func migrateLegacyItems(repoIds: [UUID]) {
+        for id in repoIds {
+            _ = read(service: service, account: id.uuidString,
+                     label: "BorgMac repository passphrase")
         }
-        return str
     }
 
     /// No-op kept for source compatibility with older call sites.
-    /// The biometric gate was removed because it added prompts
-    /// without adding real security — the Keychain items are
-    /// already gated by the user's login keychain.
     static func forgetAuthentication() {}
 
     static func delete(repoId: UUID) {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: repoId.uuidString,
-        ]
-        SecItemDelete(query as CFDictionary)
+        remove(service: service, account: repoId.uuidString)
     }
 
     // MARK: - BorgBase API token
-    //
-    // The BorgBase GraphQL API key is stored alongside the repo passphrases
-    // but in a separate service namespace, without the biometric gate so that
-    // repeated queries during a panel session don't keep prompting Touch ID.
 
     private static let borgBaseService = "com.carlos.BorgMac.BorgBase"
     private static let borgBaseAccount = "api-token"
 
     static func setBorgBaseToken(_ token: String) throws {
-        let base: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: borgBaseService,
-            kSecAttrAccount as String: borgBaseAccount,
-        ]
-        SecItemDelete(base as CFDictionary)
-        guard let data = token.data(using: .utf8) else {
-            throw KeychainError.encodingFailed
-        }
-        var attrs = base
-        attrs[kSecValueData as String] = data
-        attrs[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
-        let status = SecItemAdd(attrs as CFDictionary, nil)
-        guard status == errSecSuccess else {
-            throw KeychainError.unhandled(status)
-        }
+        try store(token, service: borgBaseService, account: borgBaseAccount,
+                  label: "BorgMac BorgBase token")
     }
 
     static func borgBaseToken() -> String? {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: borgBaseService,
-            kSecAttrAccount as String: borgBaseAccount,
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne,
-        ]
-        var item: CFTypeRef?
-        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
-              let data = item as? Data,
-              let str = String(data: data, encoding: .utf8) else {
-            return nil
-        }
-        // Transparent migration: rewrite without the legacy trusted-apps ACL
-        // so the next read doesn't trigger the system keychain dialog.
-        try? setBorgBaseToken(str)
-        return str
+        read(service: borgBaseService, account: borgBaseAccount,
+             label: "BorgMac BorgBase token").value
     }
 
     static func deleteBorgBaseToken() {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: borgBaseService,
-            kSecAttrAccount as String: borgBaseAccount,
-        ]
-        SecItemDelete(query as CFDictionary)
+        remove(service: borgBaseService, account: borgBaseAccount)
     }
 
     // MARK: - BorgBox tokens (per-server, keyed by server UUID)
@@ -169,50 +120,17 @@ enum Keychain {
     private static let borgBoxService = "com.carlos.BorgMac.BorgBox"
 
     static func setBorgBoxToken(_ token: String, for serverId: UUID) throws {
-        let base: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: borgBoxService,
-            kSecAttrAccount as String: serverId.uuidString,
-        ]
-        SecItemDelete(base as CFDictionary)
-        guard let data = token.data(using: .utf8) else {
-            throw KeychainError.encodingFailed
-        }
-        var attrs = base
-        attrs[kSecValueData as String] = data
-        attrs[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
-        let status = SecItemAdd(attrs as CFDictionary, nil)
-        guard status == errSecSuccess else {
-            throw KeychainError.unhandled(status)
-        }
+        try store(token, service: borgBoxService, account: serverId.uuidString,
+                  label: "BorgMac BorgBox token")
     }
 
     static func borgBoxToken(for serverId: UUID) -> String? {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: borgBoxService,
-            kSecAttrAccount as String: serverId.uuidString,
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne,
-        ]
-        var item: CFTypeRef?
-        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
-              let data = item as? Data,
-              let str = String(data: data, encoding: .utf8) else {
-            return nil
-        }
-        // Transparent migration: see borgBaseToken().
-        try? setBorgBoxToken(str, for: serverId)
-        return str
+        read(service: borgBoxService, account: serverId.uuidString,
+             label: "BorgMac BorgBox token").value
     }
 
     static func deleteBorgBoxToken(for serverId: UUID) {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: borgBoxService,
-            kSecAttrAccount as String: serverId.uuidString,
-        ]
-        SecItemDelete(query as CFDictionary)
+        remove(service: borgBoxService, account: serverId.uuidString)
     }
 
     // MARK: - BorgBox repo passphrases
@@ -229,49 +147,119 @@ enum Keychain {
     }
 
     static func setBorgBoxRepoPassphrase(_ passphrase: String, serverId: UUID, repo: String) throws {
-        let base: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: borgBoxRepoPassService,
-            kSecAttrAccount as String: borgBoxRepoAccount(serverId: serverId, repo: repo),
-        ]
-        SecItemDelete(base as CFDictionary)
-        guard let data = passphrase.data(using: .utf8) else {
+        try store(passphrase, service: borgBoxRepoPassService,
+                  account: borgBoxRepoAccount(serverId: serverId, repo: repo),
+                  label: "BorgMac BorgBox repository passphrase")
+    }
+
+    static func borgBoxRepoPassphrase(serverId: UUID, repo: String) -> String? {
+        read(service: borgBoxRepoPassService,
+             account: borgBoxRepoAccount(serverId: serverId, repo: repo),
+             label: "BorgMac BorgBox repository passphrase").value
+    }
+
+    static func deleteBorgBoxRepoPassphrase(serverId: UUID, repo: String) {
+        remove(service: borgBoxRepoPassService,
+               account: borgBoxRepoAccount(serverId: serverId, repo: repo))
+    }
+
+    // MARK: - Generic item storage
+
+    private static func store(_ value: String, service: String, account: String, label: String) throws {
+        guard let data = value.data(using: .utf8) else {
             throw KeychainError.encodingFailed
         }
-        var attrs = base
-        attrs[kSecValueData as String] = data
-        attrs[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
+        remove(service: service, account: account)
+
+        var attrs: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecAttrLabel as String: label,
+            kSecAttrGeneric as String: aclMarker,
+            kSecValueData as String: data,
+        ]
+        if let access = openAccess(label: label) {
+            attrs[kSecAttrAccess as String] = access
+        }
         let status = SecItemAdd(attrs as CFDictionary, nil)
         guard status == errSecSuccess else {
             throw KeychainError.unhandled(status)
         }
     }
 
-    static func borgBoxRepoPassphrase(serverId: UUID, repo: String) -> String? {
+    /// Reads an item. If it was written before the open access list
+    /// existed, rewrites it once with that list.
+    private static func read(service: String, account: String, label: String) -> (value: String?, status: OSStatus) {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: borgBoxRepoPassService,
-            kSecAttrAccount as String: borgBoxRepoAccount(serverId: serverId, repo: repo),
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
             kSecReturnData as String: true,
+            kSecReturnAttributes as String: true,
             kSecMatchLimit as String: kSecMatchLimitOne,
         ]
         var item: CFTypeRef?
-        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
-              let data = item as? Data,
-              let str = String(data: data, encoding: .utf8) else {
-            return nil
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        guard status == errSecSuccess,
+              let dict = item as? [String: Any],
+              let data = dict[kSecValueData as String] as? Data,
+              let value = String(data: data, encoding: .utf8) else {
+            return (nil, status == errSecSuccess ? errSecDecode : status)
         }
-        // Transparent migration: see borgBaseToken().
-        try? setBorgBoxRepoPassphrase(str, serverId: serverId, repo: repo)
-        return str
+        if (dict[kSecAttrGeneric as String] as? Data) != aclMarker {
+            do {
+                try store(value, service: service, account: account, label: label)
+            } catch {
+                NSLog("%@", "BorgMac: could not migrate keychain item \(service)/\(account): \(error.localizedDescription)")
+            }
+        }
+        return (value, errSecSuccess)
     }
 
-    static func deleteBorgBoxRepoPassphrase(serverId: UUID, repo: String) {
+    private static func remove(service: String, account: String) {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: borgBoxRepoPassService,
-            kSecAttrAccount as String: borgBoxRepoAccount(serverId: serverId, repo: repo),
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
         ]
         SecItemDelete(query as CFDictionary)
+    }
+
+    /// An access list whose decrypt permission is not tied to one binary,
+    /// so every BorgMac build (GUI and launchd runner alike) can read the
+    /// item without a dialog while the login keychain is unlocked. Changing
+    /// the access list itself stays restricted to the creating app.
+    ///
+    /// Uses the legacy SecAccess API on purpose: it is the only way to set
+    /// an access list on file-keychain items, and the data protection
+    /// keychain needs a provisioning profile that ad-hoc builds don't have.
+    private static func openAccess(label: String) -> SecAccess? {
+        var access: SecAccess?
+        guard SecAccessCreate(label as CFString, nil, &access) == errSecSuccess,
+              let access else { return nil }
+        if let acls = SecAccessCopyMatchingACLList(access, kSecACLAuthorizationDecrypt) as? [SecACL] {
+            for acl in acls {
+                // nil application list = any application, no prompt.
+                SecACLSetContents(acl, nil, label as CFString, [])
+            }
+        }
+        return access
+    }
+}
+
+/// Why a passphrase couldn't be read, phrased for the schedule status.
+struct KeychainReadError: Error {
+    let status: OSStatus
+
+    var message: String {
+        switch status {
+        case errSecItemNotFound:
+            return "no passphrase stored in the keychain for this repository. Open BorgMac and set it via \"Update passphrase\"."
+        case errSecInteractionNotAllowed, errSecAuthFailed, errSecUserCanceled:
+            return "macOS didn't let the background backup read the passphrase (keychain locked, or the entry still belongs to another BorgMac build). Open BorgMac once so it can update the entry, then run the backup again."
+        default:
+            return "the keychain returned error \(status) while reading the passphrase"
+        }
     }
 }
